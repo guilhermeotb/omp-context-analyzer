@@ -1,368 +1,547 @@
 # Plano de Implementação — omp-context-analyzer v2
+## Foco: Model Benchmarking e Análise de Decaimento de Velocidade
 
-## Visão Geral
+## Objetivo Principal
 
-Evolução do script atual para suportar múltiplas fontes de dados, exportação estruturada, métricas avançadas e melhor organização de saída.
+Evoluir o script para gerar **relatórios comparativos de modelos** e **análises quantitativas de como o crescimento do contexto afeta a velocidade de decode**, especialmente nos primeiros tokens de uma resposta.
 
-**Total estimado**: ~14-18 horas de desenvolvimento
-
----
-
-## Fase 1: Infraestrutura de Dados (3-4h)
-
-### 1.1 Suportar JSONL como fonte de dados alternativa
-**Estimativa**: 2-3h  
-**Prioridade**: Alta
-
-**Objetivo**: Permitir análise de sessões não registradas no stats.db
-
-**Implementação**:
-- Criar módulo `data_sources.py` com classes:
-  - `SQLiteSource`: leitura atual do stats.db
-  - `JSONLSource`: parsing de `~/.omp/agent/sessions/**/*.jsonl`
-- Interface comum: `list_sessions()`, `fetch_messages(session_id)`
-- Flag `--source {sqlite,jsonl,auto}` (padrão: auto = tenta sqlite primeiro)
-- Fallback automático: se sessão não existe no sqlite, busca no JSONL
-
-**Métricas disponíveis no JSONL**:
-```json
-{
-  "usage": {
-    "input": 1100,
-    "output": 372,
-    "cacheRead": 13254,
-    "cacheWrite": 0,
-    "totalTokens": 14726
-  },
-  "duration": 230578.85,
-  "ttft": 226216.81,
-  "model": "llama.cpp/...",
-  "provider": "llama.cpp",
-  "api": "openai-responses"
-}
-```
-
-**Arquivos afetados**:
-- Novo: `data_sources.py`
-- Modificado: `extract_data.py` (refatorar para usar interface)
-
-**Testes**:
-- Comparar resultados sqlite vs jsonl para mesma sessão
-- Validar parsing de JSONL com diferentes estruturas (message types)
+**Total estimado**: ~16-22 horas
 
 ---
 
-### 1.2 Adicionar filtro explícito por session-id
-**Estimativa**: 30min  
-**Prioridade**: Alta
+## Análise do Problema
 
-**Objetivo**: Permitir busca direta por ID de sessão (útil para automação)
+### Por que o contexto afeta a velocidade?
 
-**Implementação**:
-```bash
-python extract_data.py --session-id "01a093bb-86af-700e-914b-db75df3e4ea9"
-```
+1. **Prefill (primeira passada)**: Modelo processa todo o prompt → mais tokens = mais lento
+2. **Decode (geração)**: Cada token novo requer atenção sobre TODO o contexto → O(n²) em transformers
+3. **Cache KV**: Modelos com cache eficiente mitigam, mas não eliminam o impacto
 
-- Match parcial: `--session-id-prefix "01a093bb"`
-- Combina com `--source` para buscar em ambas as fontes
+### O que queremos medir?
 
-**Arquivos afetados**:
-- Modificado: `extract_data.py` (argparse + lógica de busca)
+- **TTFT (Time to First Token)**: Quanto tempo até o primeiro token sair?
+- **Decode TPS**: Tokens/segundo durante geração (excluindo prefill)
+- **Curva de decaimento**: Como TPS cai conforme contexto cresce
+- **Comparação entre modelos**: Qual modelo degrada menos?
 
 ---
 
-## Fase 2: Exportação Estruturada (2-3h)
+## Fase 1: Extração de Dados Temporais Completos (3-4h)
 
-### 2.1 Exportar resultados em múltiplos formatos
+### 1.1 Capturar TTFT e separar prefill vs decode
 **Estimativa**: 2h  
-**Prioridade**: Média
+**Prioridade**: Crítica
 
-**Objetivo**: Gerar dados analisados além dos gráficos PNG
-
-**Formatos**:
-1. **CSV**: tabela plana com todas as mensagens
-   ```csv
-   timestamp,session,input_tokens,output_tokens,tps,duration,model
-   1789185041,session1,1100,372,1.61,230578,model1
-   ```
-
-2. **JSON**: estrutura aninhada por sessão
-   ```json
-   {
-     "sessions": [
-       {
-         "id": "session1",
-         "messages": [...],
-         "summary": {
-           "total_messages": 246,
-           "context_growth": 92920,
-           "avg_tps": 49.2
-         }
-       }
-     ]
-   }
-   ```
-
-3. **Markdown**: relatório com tabelas e estatísticas
-   ```markdown
-   ## Sessão 2026-12-17
-   
-   | Métrica | Valor |
-   |---------|-------|
-   | Mensagens | 246 |
-   | Contexto inicial | 13,929 |
-   | Contexto pico | 106,849 |
-   | TPS médio | 49.2 |
-   ```
+**Objetivo**: Calcular decode TPS real (excluindo tempo de prefill)
 
 **Implementação**:
-- Novo módulo `exporters.py`:
-  - `export_csv(data, path)`
-  - `export_json(data, path)`
-  - `export_markdown(data, path)`
-- Flag `--export {csv,json,md,all}` (padrão: nenhum)
-- Flag `--output-dir <path>` para configurar diretório de saída
+```python
+def compute_temporal_metrics(messages):
+    """
+    Separar métricas em:
+    - prefill_time: ttft (time to first token)
+    - decode_time: duration - ttft
+    - prefill_tps: input_tokens / (ttft / 1000)  [tokens processados por seg]
+    - decode_tps: output_tokens / ((duration - ttft) / 1000)
+    """
+    results = []
+    for msg in messages:
+        if msg.ttft and msg.duration:
+            prefill_sec = msg.ttft / 1000
+            decode_sec = (msg.duration - msg.ttft) / 1000
+            
+            if prefill_sec > 0 and decode_sec > 0:
+                results.append({
+                    'timestamp': msg.timestamp,
+                    'context_tokens': msg.input_tokens,
+                    'output_tokens': msg.output_tokens,
+                    'ttft': msg.ttft,
+                    'prefill_tps': msg.input_tokens / prefill_sec,
+                    'decode_tps': msg.output_tokens / decode_sec,
+                    'effective_tps': msg.output_tokens / (msg.duration / 1000),
+                })
+    return results
+```
+
+**Métricas calculadas**:
+- `ttft`: latência até primeiro token (ms)
+- `prefill_tps`: velocidade de processamento do prompt
+- `decode_tps`: velocidade de geração (métrica principal!)
+- `effective_tps`: throughput end-to-end (inclui prefill)
 
 **Arquivos afetados**:
-- Novo: `exporters.py`
-- Modificado: `extract_data.py`
+- Modificado: `extract_data.py` ou novo `temporal_metrics.py`
 
 ---
 
-## Fase 3: Melhorias nos Gráficos (2-3h)
-
-### 2.2 Corrigir rótulo do eixo temporal
-**Estimativa**: 15min  
-**Prioridade**: Alta
-
-**Problema atual**: Timestamps Unix absolutos mostrados como "Tempo (s)"
-
-**Solução**:
-- Opção 1: Tempo relativo (segundos desde primeira mensagem)
-  ```
-  0s, 10s, 20s, ...
-  ```
-- Opção 2: Timestamp UTC explícito
-  ```
-  2026-12-17 00:19, 00:20, ...
-  ```
-- Flag `--time-format {relative,utc}` (padrão: relative)
-
-**Implementação**:
-```python
-def format_time_axis(timestamps, format="relative"):
-    if format == "relative":
-        return [(t - timestamps[0]) for t in timestamps]
-    else:
-        return [datetime.fromtimestamp(t).strftime("%H:%M") for t in timestamps]
-```
-
----
-
-### 2.3 Separar timelines por sessão no modo --all
-**Estimativa**: 45min  
-**Prioridade**: Média
-
-**Problema atual**: `--all` mistura linhas do tempo de sessões diferentes
-
-**Solução**:
-- Gerar um gráfico por sessão (não misturar)
-- Ou subplot vertical: uma linha temporal por sessão
-- Flag `--all-mode {separate,combined}` (padrão: separate)
-
-**Implementação**:
-```python
-if args.all and args.all_mode == "separate":
-    for session_id, data in group_by_session(messages):
-        chart_time_series(data, title=f"Sessão {session_id}")
-```
-
----
-
-## Fase 4: Métricas Avançadas (3-4h)
-
-### 4.1 Usar colunas adicionais do stats.db
+### 1.2 Extrair metadados do modelo
 **Estimativa**: 1-2h  
-**Prioridade**: Média
+**Prioridade**: Crítica
 
-**Colunas disponíveis mas ignoradas**:
-- `ttft`: Time to first token (ms)
-- `stop_reason`: success, error, cancelled
-- `error_message`: descrição de erros
-- `cache_read_tokens`, `cache_write_tokens`: uso de cache
-- `model`, `provider`, `api`: identificação do modelo
-- `cost_input`, `cost_output`, `cost_total`: custos
+**Objetivo**: Identificar qual modelo foi usado em cada mensagem
+
+**Dados necessários** (já existem no stats.db):
+- `model`: nome do modelo (ex: "claude-opus-4-5", "gpt-5.2")
+- `provider`: anthropic, openai, etc
+- `api`: messages, responses, etc
 
 **Implementação**:
-1. **Análise de TTFT** (time to first token):
-   - Gráfico: TTFT vs contexto
-   - Estatísticas: média, p50, p95, p99
-   
-2. **Análise de erros**:
-   - Contar mensagens com `stop_reason != 'success'`
-   - Listar erros mais comuns
-   - Destacar no gráfico temporal (marcadores vermelhos)
-
-3. **Análise de cache**:
-   - % de tokens servidos do cache
-   - Economia estimada (cache_read_tokens vs input_tokens)
-
-4. **Breakdown por modelo**:
-   - Se múltiplos modelos na sessão, separar por modelo
-   - Comparar TPS entre modelos
-
-**Novo módulo**: `metrics.py`
 ```python
-def analyze_ttft(messages):
-    return {
-        "mean": np.mean([m.ttft for m in messages]),
-        "p50": np.percentile(...),
-        "p95": np.percentile(...),
-    }
-
-def analyze_errors(messages):
-    return {
-        "total_errors": len([m for m in messages if m.stop_reason != 'success']),
-        "by_reason": Counter(m.stop_reason for m in messages),
-    }
+def group_by_model(messages):
+    """Agrupar mensagens por modelo para comparação"""
+    from collections import defaultdict
+    grouped = defaultdict(list)
+    for msg in messages:
+        grouped[msg.model].append(msg)
+    return dict(grouped)
 ```
 
-**Arquivos afetados**:
-- Novo: `metrics.py`
-- Modificado: `extract_data.py` (integrar novas métricas)
+**Saída**:
+```
+Modelo: claude-opus-4-5 (245 mensagens)
+  Contexto médio: 45,231 tokens
+  Decode TPS médio: 52.3 t/s
+  TTFT médio: 1,847 ms
+
+Modelo: gpt-5.2 (189 mensagens)
+  Contexto médio: 42,108 tokens
+  Decode TPS médio: 61.7 t/s
+  TTFT médio: 1,234 ms
+```
 
 ---
 
-### 4.2 Distinguir throughput efetivo vs decode TPS
+## Fase 2: Análise de Decaimento por Contexto (4-5h)
+
+### 2.1 Binagem de contexto e cálculo de TPS médio
+**Estimativa**: 2h  
+**Prioridade**: Crítica
+
+**Objetivo**: Ver como decode TPS varia com tamanho do contexto
+
+**Implementação**:
+```python
+def analyze_context_decay(messages, bins=20):
+    """
+    Dividir contexto em faixas e calcular TPS médio por faixa
+    
+    Returns:
+        bins: centros das faixas de contexto
+        decode_tps_means: TPS médio por faixa
+        counts: número de mensagens por faixa
+    """
+    contexts = [m.input_tokens for m in messages]
+    decode_tps = [m.decode_tps for m in messages]
+    
+    # Criar bins adaptativos
+    min_ctx, max_ctx = min(contexts), max(contexts)
+    bin_edges = np.linspace(min_ctx, max_ctx, bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    
+    # Calcular média por bin
+    bin_tps_means = []
+    bin_counts = []
+    for i in range(bins):
+        mask = (contexts >= bin_edges[i]) & (contexts < bin_edges[i+1])
+        if mask.sum() > 0:
+            bin_tps_means.append(np.mean(decode_tps[mask]))
+            bin_counts.append(mask.sum())
+        else:
+            bin_tps_means.append(None)
+            bin_counts.append(0)
+    
+    return bin_centers, bin_tps_means, bin_counts
+```
+
+**Gráfico gerado**:
+```
+Decode TPS vs Context Size
+    ^
+ 80 |    *
+    |   * *
+ 60 |  *   *
+    | *     *
+ 40 |*       *
+    +-----------------> Context (tokens)
+    0   20k  40k  60k  80k  100k
+```
+
+**Análise**:
+- Identificar ponto de inflexão (onde TPS cai mais rápido)
+- Calcular taxa de decaimento: `(TPS_max - TPS_min) / (context_max - context_min)`
+
+---
+
+### 2.2 Análise de TTFT vs contexto
 **Estimativa**: 1h  
 **Prioridade**: Alta
 
-**Problema atual**: `output_tokens / duration` mistura:
-- Tempo de processamento do prompt (prefill)
-- Tempo de geração (decode)
-- Latência de rede
-
-**Solução**: Separar em duas métricas:
-
-1. **Throughput efetivo** (end-to-end):
-   ```
-   throughput = output_tokens / (duration / 1000)
-   ```
-   Já calculado atualmente.
-
-2. **Decode TPS** (apenas geração):
-   ```
-   decode_tps = output_tokens / ((duration - ttft) / 1000)
-   ```
-   Remove o tempo de prefill.
+**Objetivo**: Medir impacto do contexto na latência inicial
 
 **Implementação**:
 ```python
-def compute_tps(messages):
-    effective = []
-    decode = []
-    for m in messages:
-        dur_sec = m.duration / 1000
-        if dur_sec > 0:
-            effective.append(m.output_tokens / dur_sec)
-        
-        decode_sec = (m.duration - m.ttft) / 1000
-        if decode_sec > 0:
-            decode.append(m.output_tokens / decode_sec)
+def analyze_ttft_vs_context(messages):
+    """
+    TTFT geralmente cresce linearmente ou quadraticamente com contexto
+    """
+    contexts = np.array([m.input_tokens for m in messages])
+    ttfts = np.array([m.ttft for m in messages])
     
-    return effective, decode
+    # Regressão linear
+    slope, intercept = np.polyfit(contexts, ttfts, 1)
+    
+    # Regressão quadrática (se contexto grande)
+    if max(contexts) > 50000:
+        coeffs = np.polyfit(contexts, ttfts, 2)
+        quadratic = True
+    else:
+        quadratic = False
+    
+    return {
+        'linear_slope': slope,
+        'linear_intercept': intercept,
+        'quadratic': quadratic,
+        'quadratic_coeffs': coeffs if quadratic else None,
+    }
 ```
 
-**Gráficos**:
-- Adicionar linha tracejada para decode TPS no gráfico temporal
-- Scatter plot com opção `--tps-metric {effective,decode,both}`
+**Interpretação**:
+- **Linear**: TTFT cresce proporcionalmente ao contexto
+- **Quadrático**: Attention O(n²) dominando (contexto muito grande)
 
 ---
 
-## Fase 5: Configuração e UX (1-2h)
+### 2.3 Detecção de cold start vs warm cache
+**Estimativa**: 1-2h  
+**Prioridade**: Média
 
-### 5.1 Configurar diretório de saída
+**Objetivo**: Identificar se contexto grande é primeira vez ou reuso
+
+**Heurística**:
+```python
+def detect_cache_warmth(messages):
+    """
+    Se contexto anterior era similar mas TTFT caiu → cache quente
+    """
+    # Ordenar por timestamp
+    messages = sorted(messages, key=lambda m: m.timestamp)
+    
+    cache_events = []
+    for i in range(1, len(messages)):
+        prev, curr = messages[i-1], messages[i]
+        
+        # Mesmo modelo, contexto similar, mas TTFT caiu muito
+        if (prev.model == curr.model and
+            abs(curr.input_tokens - prev.input_tokens) < 1000 and
+            curr.ttft < prev.ttft * 0.7):  # TTFT caiu 30%+
+            cache_events.append({
+                'timestamp': curr.timestamp,
+                'context': curr.input_tokens,
+                'ttft_before': prev.ttft,
+                'ttft_after': curr.ttft,
+                'improvement': (prev.ttft - curr.ttft) / prev.ttft,
+            })
+    
+    return cache_events
+```
+
+**Uso**: Excluir mensagens com cache frio da análise de decaimento
+
+---
+
+## Fase 3: Geração de Reports Comparativos (4-5h)
+
+### 3.1 Relatório Markdown com tabelas comparativas
+**Estimativa**: 2h  
+**Prioridade**: Crítica
+
+**Objetivo**: Gerar relatório legível comparando modelos
+
+**Estrutura**:
+```markdown
+# Benchmark de Modelos — omp-context-analyzer
+
+**Período**: 2026-12-01 a 2026-12-18  
+**Total de mensagens**: 1,247  
+**Modelos analisados**: 3
+
+## Resumo Executivo
+
+| Modelo | Mensagens | Contexto Médio | Decode TPS | TTFT Médio | Degradação |
+|--------|-----------|----------------|------------|------------|------------|
+| claude-opus-4-5 | 456 | 45,231 | 52.3 t/s | 1,847 ms | -18% |
+| gpt-5.2 | 389 | 42,108 | 61.7 t/s | 1,234 ms | -12% |
+| llama.cpp/local | 402 | 38,945 | 28.4 t/s | 3,210 ms | -31% |
+
+**Vencedor**: gpt-5.2 (melhor equilíbrio velocidade/latência)
+
+## Análise de Decaimento por Contexto
+
+### claude-opus-4-5
+![Decay Curve](charts/claude-opus-4-5_decay.png)
+
+- **Ponto de inflexão**: ~60k tokens
+- **Taxa de decaimento**: -0.3 t/s por 1k tokens
+- **Melhor performance**: 0-20k tokens (58.2 t/s médio)
+- **Pior performance**: 80k+ tokens (42.1 t/s médio)
+
+### gpt-5.2
+![Decay Curve](charts/gpt-5-2_decay.png)
+
+- **Ponto de inflexão**: ~75k tokens
+- **Taxa de decaimento**: -0.15 t/s por 1k tokens
+- **Melhor performance**: 0-30k tokens (65.8 t/s médio)
+- **Pior performance**: 80k+ tokens (58.3 t/s médio)
+
+## TTFT vs Contexto
+
+| Contexto | claude TTFT | gpt TTFT | Ratio |
+|----------|-------------|----------|-------|
+| 0-10k | 890 ms | 612 ms | 1.45x |
+| 10-30k | 1,450 ms | 987 ms | 1.47x |
+| 30-50k | 2,180 ms | 1,543 ms | 1.41x |
+| 50k+ | 3,421 ms | 2,310 ms | 1.48x |
+
+**Conclusão**: claude tem TTFT ~1.45x maior que gpt em todas as faixas
+
+## Recomendações
+
+1. **Para contexto pequeno (<30k)**: gpt-5.2 é 18% mais rápido
+2. **Para contexto médio (30-60k)**: gpt-5.2 ainda leva vantagem (15%)
+3. **Para contexto grande (>60k)**: claude degrada menos (-18% vs -12%)
+4. **Para latência crítica**: gpt-5.2 tem TTFT 33% menor
+
+## Metodologia
+
+- **Decode TPS**: output_tokens / (duration - ttft)
+- **TTFT**: time to first token (ms)
+- **Decaimento**: variação percentual de TPS do melhor ao pior contexto
+- **Período de análise**: últimas 30 dias de histórico
+```
+
+**Implementação**:
+```python
+def generate_report(models_data, output_path):
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write("# Benchmark de Modelos\n\n")
+        
+        # Resumo executivo
+        f.write("## Resumo Executivo\n\n")
+        f.write("| Modelo | Mensagens | Decode TPS | TTFT | Degradação |\n")
+        f.write("|--------|-----------|------------|------|------------|\n")
+        
+        for model, data in models_data.items():
+            f.write(f"| {model} | {data['count']} | {data['decode_tps']:.1f} | "
+                   f"{data['ttft']:.0f} ms | {data['decay']:.1f}% |\n")
+        
+        # Análise por modelo
+        for model, data in models_data.items():
+            f.write(f"\n## {model}\n\n")
+            f.write(f"![Decay](charts/{model}_decay.png)\n\n")
+            f.write(f"- Ponto de inflexão: {data['inflection']:,} tokens\n")
+            f.write(f"- Taxa de decaimento: {data['decay_rate']:.2f} t/s por 1k tokens\n")
+```
+
+---
+
+### 3.2 Exportar CSV para análise externa
+**Estimativa**: 1h  
+**Prioridade**: Alta
+
+**Objetivo**: Permitir análise no Excel/pandas
+
+**Estrutura CSV**:
+```csv
+timestamp,session,model,provider,context_tokens,output_tokens,ttft_ms,prefill_tps,decode_tps,effective_tps,stop_reason
+1789185041,session1,claude-opus-4-5,anthropic,45231,1234,1847,24.5,52.3,48.7,success
+1789185102,session1,gpt-5.2,openai,42108,1567,1234,34.2,61.7,58.3,success
+```
+
+**Implementação**:
+```python
+def export_csv(data, path):
+    import csv
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=data[0].keys())
+        writer.writeheader()
+        writer.writerows(data)
+```
+
+---
+
+### 3.3 Gráficos comparativos
+**Estimativa**: 1-2h  
+**Prioridade**: Alta
+
+**Gráficos gerados**:
+
+1. **Decode TPS vs Contexto** (todos os modelos no mesmo plot)
+2. **TTFT vs Contexto** (linhas separadas por modelo)
+3. **Heatmap**: Modelo × Faixa de Contexto → TPS médio
+4. **Box plot**: Distribuição de TPS por modelo
+
+**Implementação**:
+```python
+def plot_model_comparison(models_data, output_dir):
+    fig, axes = plt.subplots(2, 2, figsize=(16, 12))
+    
+    # Plot 1: Decode TPS vs Contexto
+    ax = axes[0, 0]
+    for model, data in models_data.items():
+        ax.plot(data['context_bins'], data['decode_tps'], label=model, linewidth=2)
+    ax.set_xlabel('Contexto (tokens)')
+    ax.set_ylabel('Decode TPS')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    
+    # Plot 2: TTFT vs Contexto
+    ax = axes[0, 1]
+    for model, data in models_data.items():
+        ax.plot(data['context_bins'], data['ttft'], label=model)
+    ax.set_xlabel('Contexto (tokens)')
+    ax.set_ylabel('TTFT (ms)')
+    ax.legend()
+    
+    # Plot 3: Heatmap
+    ax = axes[1, 0]
+    # ... heatmap implementation
+    
+    # Plot 4: Box plot
+    ax = axes[1, 1]
+    models = list(models_data.keys())
+    tps_data = [models_data[m]['all_tps'] for m in models]
+    ax.boxplot(tps_data, labels=models)
+    ax.set_ylabel('Decode TPS')
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, 'model_comparison.png'), dpi=150)
+```
+
+---
+
+## Fase 4: Filtros e Configurações (2-3h)
+
+### 4.1 Filtro por modelo
 **Estimativa**: 30min  
 **Prioridade**: Alta
 
-**Problema atual**: Saída fixa no Desktop
-
-**Solução**:
 ```bash
-python extract_data.py --output-dir "C:/Users/Guilherme/Reports"
-```
+# Analisar apenas um modelo
+python extract_data.py --model "claude-opus-4-5"
 
-- Flag `--output-dir <path>`
-- Criar diretório se não existir
-- Padrão: continua sendo Desktop
+# Excluir um modelo
+python extract_data.py --exclude-model "gpt-4"
 
-**Implementação**:
-```python
-parser.add_argument("--output-dir", type=str, 
-                    default=os.path.expandvars(r"%USERPROFILE%/Desktop"))
-args = parser.parse_args()
-os.makedirs(args.output_dir, exist_ok=True)
+# Comparar dois modelos específicos
+python extract_data.py --compare "claude-opus-4-5,gpt-5.2"
 ```
 
 ---
 
-### 5.2 Modo verbose e logging
-**Estimativa**: 45min  
-**Prioridade**: Baixa
-
-**Objetivo**: Debug e transparência
-
-**Implementação**:
-- Flag `--verbose` ou `-v`
-- Log de cada passo:
-  ```
-  [INFO] Conectando ao banco: C:/Users/Guilherme/.omp/stats.db
-  [INFO] Buscando mensagens da sessão: 01a093bb...
-  [INFO] Encontradas 246 mensagens
-  [INFO] Calculando TPS médio: 49.2
-  [INFO] Salvando gráfico: ctx_tps_session1.png
-  ```
-
-- Usar módulo `logging` do Python
-
----
-
-## Fase 6: Testes e Documentação (2-3h)
-
-### 6.1 Testes automatizados
-**Estimativa**: 1-2h  
+### 4.2 Filtro por período
+**Estimativa**: 30min  
 **Prioridade**: Média
 
-**Testes.unitários**:
-- `test_data_sources.py`: validar parsing sqlite e jsonl
-- `test_metrics.py`: calcular TPS, TTFT, erros
-- `test_exporters.py`: gerar CSV/JSON/MD e validar formato
+```bash
+# Últimos 7 dias
+python extract_data.py --days 7
 
-**Testes de integração**:
-- Criar stats.db temporário com dados fake
-- Executar script completo
-- Validar saída (gráficos + exports)
-
-**Framework**: `pytest`
-
-**Arquivos**:
-- Novo: `tests/test_data_sources.py`
-- Novo: `tests/test_metrics.py`
-- Novo: `tests/test_exporters.py`
-- Novo: `tests/conftest.py` (fixtures)
+# Período específico
+python extract_data.py --start 2026-12-01 --end 2026-12-18
+```
 
 ---
 
-### 6.2 Atualizar README
+### 4.3 Configurar faixas de contexto
+**Estimativa**: 30min  
+**Prioridade**: Média
+
+```bash
+# Definir bins customizados
+python extract_data.py --context-bins "0,10000,20000,50000,100000"
+
+# Ou número de bins
+python extract_data.py --num-bins 30
+```
+
+---
+
+## Fase 5: Testes e Validação (3-4h)
+
+### 5.1 Testes com dados sintéticos
+**Estimativa**: 2h  
+**Prioridade**: Alta
+
+**Criar dados fake para validar**:
+```python
+def create_test_data():
+    """Gerar dados sintéticos com known decay"""
+    import random
+    
+    messages = []
+    for i in range(1000):
+        context = random.randint(1000, 100000)
+        # Simular decay: TPS = 60 - 0.0002 * context
+        expected_tps = 60 - 0.0002 * context + random.gauss(0, 2)
+        
+        messages.append({
+            'input_tokens': context,
+            'output_tokens': 500,
+            'duration': 500 / expected_tps * 1000,
+            'ttft': context * 0.05,  # TTFT linear com contexto
+        })
+    
+    return messages
+```
+
+**Validar**:
+- Script detecta o decay correto
+- Gráficos fazem sentido
+- Relatório compara modelos corretamente
+
+---
+
+### 5.2 Validação com dados reais
+**Estimativa**: 1-2h  
+**Prioridade**: Alta
+
+**Testar com**:
+- Sessão real com 500+ mensagens
+- Múltiplos modelos na mesma sessão
+- Contexto variando de 1k a 100k tokens
+
+**Checklist**:
+- [ ] Decode TPS calculado corretamente
+- [ ] TTFT extraído do stats.db
+- [ ] Gráficos mostram tendência esperada
+- [ ] Relatório gerado sem erros
+- [ ] CSV exportado pode ser aberto no Excel
+
+---
+
+## Fase 6: Documentação (2-3h)
+
+### 6.1 README com exemplos de benchmarking
 **Estimativa**: 1h  
 **Prioridade**: Alta
 
-**Seções a adicionar**:
-- Novas flags (`--session-id`, `--source`, `--export`, `--output-dir`, `--time-format`)
-- Exemplos de uso para cada caso
-- Seção "Métricas Disponíveis" explicando effective vs decode TPS
-- Seção "Formatos de Exportação" com exemplos
-- Troubleshooting expandido
+**Seções**:
+- "Como fazer benchmark de modelos"
+- "Interpretando gráficos de decaimento"
+- "Exemplo: claude vs gpt em contexto grande"
+- "Troubleshooting: dados insuficientes"
+
+---
+
+### 6.2 Guia de interpretação
+**Estimativa**: 1h  
+**Prioridade**: Média
+
+**Explicar**:
+- O que é "ponto de inflexão"
+- Como calcular taxa de decaimento
+- Quando usar effective_tps vs decode_tps
+- Significado de TTFT alto/baixo
 
 ---
 
@@ -370,63 +549,73 @@ os.makedirs(args.output_dir, exist_ok=True)
 
 | Fase | Descrição | Estimativa | Prioridade |
 |------|-----------|------------|------------|
-| 1.1 | JSONL como fonte de dados | 2-3h | Alta |
-| 1.2 | Filtro --session-id | 30min | Alta |
-| 2.1 | Export CSV/JSON/MD | 2h | Média |
-| 3.1 | Corrigir rótulo temporal | 15min | Alta |
-| 3.2 | Separar timelines --all | 45min | Média |
-| 4.1 | Métricas avançadas (TTFT, erros, cache) | 1-2h | Média |
-| 4.2 | Effective vs decode TPS | 1h | Alta |
-| 5.1 | Configurar output-dir | 30min | Alta |
-| 5.2 | Modo verbose | 45min | Baixa |
-| 6.1 | Testes automatizados | 1-2h | Média |
-| 6.2 | Atualizar README | 1h | Alta |
-| **Total** | | **11-15h** | |
+| 1.1 | Capturar TTFT e separar prefill/decode | 2h | Crítica |
+| 1.2 | Extrair metadados do modelo | 1-2h | Crítica |
+| 2.1 | Binagem de contexto e TPS médio | 2h | Crítica |
+| 2.2 | Análise TTFT vs contexto | 1h | Alta |
+| 2.3 | Detecção cold start vs warm cache | 1-2h | Média |
+| 3.1 | Relatório Markdown comparativo | 2h | Crítica |
+| 3.2 | Export CSV | 1h | Alta |
+| 3.3 | Gráficos comparativos | 1-2h | Alta |
+| 4.1 | Filtro por modelo | 30min | Alta |
+| 4.2 | Filtro por período | 30min | Média |
+| 4.3 | Configurar faixas de contexto | 30min | Média |
+| 5.1 | Testes com dados sintéticos | 2h | Alta |
+| 5.2 | Validação com dados reais | 1-2h | Alta |
+| 6.1 | README com exemplos | 1h | Alta |
+| 6.2 | Guia de interpretação | 1h | Média |
+| **Total** | | **16-22h** | |
 
 ---
 
-## Ordem de Implementação Sugerida
+## Ordem de Implementação
 
-**Sprint 1 (alta prioridade, 4-5h)**:
-1. Corrigir rótulo temporal (3.1)
-2. Configurar output-dir (5.1)
-3. Filtro --session-id (1.2)
-4. Effective vs decode TPS (4.2)
+**Sprint 1: Métricas Fundamentais (5-6h)**
+1. Capturar TTFT e separar prefill/decode (1.1)
+2. Extrair metadados do modelo (1.2)
+3. Binagem de contexto e TPS médio (2.1)
+4. Filtro por modelo (4.1)
 
-**Sprint 2 (funcionalidades principais, 4-6h)**:
-5. JSONL como fonte de dados (1.1)
-6. Export CSV/JSON/MD (2.1)
-7. Atualizar README (6.2)
+**Sprint 2: Relatórios (4-5h)**
+5. Relatório Markdown comparativo (3.1)
+6. Gráficos comparativos (3.3)
+7. Export CSV (3.2)
 
-**Sprint 3 (melhorias, 3-4h)**:
-8. Métricas avançadas (4.1)
-9. Separar timelines --all (3.2)
-10. Modo verbose (5.2)
+**Sprint 3: Análises Avançadas (3-4h)**
+8. Análise TTFT vs contexto (2.2)
+9. Detecção cold start vs warm cache (2.3)
+10. Filtro por período (4.2)
 
-**Sprint 4 (qualidade, 1-2h)**:
-11. Testes automatizados (6.1)
-
----
-
-## Riscos e Dependências
-
-**Riscos**:
-- JSONL pode ter estrutura variável entre versões do omp → precisa parsing robusto
-- Métricas dependem de dados completos (ttft pode ser null em alguns casos)
-- Export MD pode ficar muito grande para sessões com milhares de mensagens → precisa limit
-
-**Dependências externas**:
-- Nenhuma nova dependência além de `pytest` para testes
-- Manter compatibilidade com Python 3.8+
+**Sprint 4: Qualidade (4-6h)**
+11. Testes com dados sintéticos (5.1)
+12. Validação com dados reais (5.2)
+13. README e documentação (6.1, 6.2)
 
 ---
 
 ## Critérios de Aceite
 
-- [ ] Script suporta sqlite e jsonl
-- [ ] Export funciona em CSV, JSON e MD
-- [ ] Gráficos mostram tempo relativo ou UTC corretamente
-- [ ] Métricas de TTFT e decode TPS disponíveis
-- [ ] Testes cobrem >80% do código
-- [ ] README documenta todas as novas features
-- [ ] Retrocompatibilidade mantida (flags antigas funcionam)
+- [ ] Decode TPS calculado corretamente (excluindo TTFT)
+- [ ] Gráficos mostram curva de decaimento clara
+- [ ] Relatório compara 2+ modelos lado a lado
+- [ ] CSV exportado pode ser analisado no Excel
+- [ ] Filtros por modelo e período funcionam
+- [ ] Testes cobrem casos extremos (contexto 1k, 100k+)
+- [ ] README tem exemplo de benchmark completo
+
+---
+
+## Métricas de Sucesso
+
+**Para validar que o script funciona**:
+1. Identificar modelo com menor degradação em contexto grande
+2. Quantificar impacto: "modelo X degrada 18% vs modelo Y degrada 12%"
+3. Identificar ponto ótimo de contexto para cada modelo
+4. Gerar relatório que um leigo entende
+
+**Exemplo de output esperado**:
+```
+Conclusão: Para contextos >60k tokens, gpt-5.2 mantém 88% da velocidade
+enquanto claude mantém apenas 82%. Para latência crítica (TTFT < 2s),
+gpt-5.2 é 1.45x mais rápido em todas as faixas de contexto.
+```
